@@ -1,0 +1,33 @@
+[Unit]
+Description=Inverter readings, outage history and Shelly control
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=inverter
+Group=inverter
+WorkingDirectory=/opt/homeserver/current/backend
+EnvironmentFile=/etc/inverter/monitor.env
+Environment=READINGS_API_HOST=127.0.0.1 READINGS_API_PORT=8080
+Environment=ENERGY_STATE_PATH=/var/lib/inverter/energy-state.json
+Environment=SNAPSHOT_JOURNAL_DIRECTORY=/var/lib/inverter/snapshots
+StateDirectory=inverter
+StateDirectoryMode=0700
+UMask=0077
+ExecStartPre=/usr/bin/test -n ${SHELLY_HOST}
+ExecStartPre=/usr/bin/test -s /var/lib/inverter/energy-state.json
+ExecStart=/usr/local/bin/node bin/serve-readings.cjs
+Restart=always
+RestartSec=15s
+TimeoutStopSec=45s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+LogRateLimitIntervalSec=1min
+LogRateLimitBurst=60
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,21 @@
+# Only templates and reviewed source belong here.
+.env*
+*.env
+!.env.example
+!monitor.env.example
+private/
+incoming/
+releases/
+current
+previous
+data/
+snapshots/
+node_modules/
+dist/
+*.tar*
+*.jsonl
+energy-state.json
+*.pem
+*.key
+*.log
+__pycache__/

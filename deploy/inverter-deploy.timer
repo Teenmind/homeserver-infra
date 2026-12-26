@@ -1,0 +1,11 @@
+[Unit]
+Description=Check both inverter main branches every five minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=5min
+AccuracySec=15s
+Unit=inverter-deploy.service
+
+[Install]
+WantedBy=timers.target

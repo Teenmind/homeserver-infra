@@ -1,0 +1,210 @@
+#!/usr/bin/python3 -I
+"""Publish a tested main pair. Only the isolated builder downloads or runs project code."""
+import argparse
+import datetime as dt
+import fcntl
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from urllib.request import ProxyHandler, build_opener
+
+ROOT = Path('/opt/homeserver')
+RELEASES = ROOT / 'releases'
+STATE = Path('/var/lib/inverter-deploy')
+CANDIDATE = Path('/var/cache/inverter-build/candidate')
+BUILDER = Path('/usr/local/libexec/inverter-deploy/run-build')
+SERVICE = 'inverter-readings.service'
+CHECKPOINT = Path('/var/lib/inverter/energy-state.json')
+LAN = 'http://192.0.2.10'
+http = build_opener(ProxyHandler({}))
+
+
+def revisions(directory):
+    manifest = directory / 'REVISIONS'
+    if not manifest.is_file() or manifest.is_symlink() or manifest.stat().st_size > 200:
+        raise ValueError('Missing or unsafe manifest')
+    match = re.fullmatch(r'backend ([0-9a-f]{40})\ndashboard ([0-9a-f]{40})\n', manifest.read_text())
+    if not match:
+        raise ValueError('Invalid release revisions')
+    return match.groups()
+
+
+def read_health(base):
+    # The collector may be writing its energy checkpoint during a probe.
+    for attempt in range(3):
+        try:
+            with http.open(base + '/api/health', timeout=8) as response:
+                return json.load(response)
+        except TimeoutError:
+            if attempt == 2:
+                raise
+            print('Health request timed out, retrying', base, flush=True)
+            time.sleep(2)
+
+
+def require_ready():
+    health = read_health('http://127.0.0.1:8080')
+    timestamp = dt.datetime.fromisoformat(health['lastSnapshotAt'])
+    if health['status'] != 'ok' or not 0 <= time.time() - timestamp.timestamp() < 30:
+        raise ValueError('Waiting for fresh readings')
+    return timestamp
+
+
+def check_dashboard(release):
+    index = (release / 'dashboard/index.html').read_bytes()
+    with http.open(LAN + '/', timeout=8) as response:
+        if response.read() != index:
+            raise ValueError('Unexpected dashboard served')
+    if read_health(LAN)['status'] != 'ok':
+        raise ValueError('Dashboard API unavailable')
+
+
+def wait_ready(previous, timeout=150):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if require_ready() > previous:
+                return
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        if time.monotonic() >= deadline:
+            raise RuntimeError('No advancing healthy backend readings')
+        time.sleep(3)
+
+
+def switch(link, target):
+    temporary = link.with_suffix('.next')
+    temporary.unlink(missing_ok=True)
+    temporary.symlink_to(target.relative_to(ROOT))
+    temporary.replace(link)
+
+
+def stage(active, pair):
+    target = RELEASES / (pair[0][:12] + '-' + pair[1][:12])
+    if target.exists():
+        if revisions(target) != pair:
+            raise ValueError('Release name collision')
+        return target
+    with tempfile.TemporaryDirectory(dir=RELEASES, prefix='.build-') as temp:
+        stage_dir = Path(temp)
+        for key, new, old in zip(('backend', 'dashboard'), pair, revisions(active), strict=True):
+            source = (active if new == old else CANDIDATE) / key
+            if not source.is_dir() or source.is_symlink():
+                raise ValueError('Missing or linked component: ' + key)
+            for entry in source.rglob('*'):
+                if entry.is_symlink() or not (entry.is_dir() or entry.is_file()):
+                    raise ValueError('Unsafe release entry')
+            shutil.copytree(source, stage_dir / key)
+        (stage_dir / 'REVISIONS').write_text(f'backend {pair[0]}\ndashboard {pair[1]}\n')
+        subprocess.run(['chmod', '-R', 'u=rwX,go=rX', stage_dir], check=True)
+        (stage_dir / ".automatic").touch()
+        stage_dir.rename(target)
+    return target
+
+
+def validate(release):
+    for name in ('backend/bin/serve-readings.cjs', 'backend/src/shelly/controller.cjs', 'dashboard/index.html'):
+        if not (release / name).stat().st_size:
+            raise ValueError('Empty release file: ' + name)
+    assets = re.findall(r'"(/assets/[^"]+)"', (release / 'dashboard/index.html').read_text())
+    if not assets or not all((release / 'dashboard' / name[1:]).is_file() for name in assets):
+        raise ValueError('Dashboard assets incomplete')
+
+
+def activate(active, target):
+    backend_changed = revisions(active)[0] != revisions(target)[0]
+    previous = require_ready()
+    check_dashboard(active)
+    switch(ROOT / 'previous', active)
+    pending = STATE / 'pending'
+    marker = STATE / 'pending.tmp'
+    marker.write_text(target.name)
+    marker.replace(pending)
+    try:
+        if backend_changed:
+            subprocess.run(['systemctl', 'stop', SERVICE], check=True)
+            # Preserve the last stopped checkpoint for operator recovery.
+            backup = STATE / 'energy-before.tmp'
+            shutil.copyfile(CHECKPOINT, backup)
+            backup.replace(STATE / 'energy-before.json')
+        switch(ROOT / 'current', target)
+        if backend_changed:
+            subprocess.run(['systemctl', 'start', SERVICE], check=True)
+        wait_ready(previous)
+        check_dashboard(target)
+    except BaseException:
+        print('Activation failed. Restoring', active.name, flush=True)
+        recover()
+        raise
+    pending.unlink()
+    print('Live:', target.name, flush=True)
+
+
+def recover():
+    previous = (ROOT / 'previous').resolve(strict=True)
+    if previous.parent != RELEASES:
+        raise ValueError('Invalid fallback directory')
+    validate(previous)
+    pending = STATE / 'pending'
+    failed = pending.read_text().strip()
+    if not re.fullmatch(r'[a-f0-9]{12}-[a-f0-9]{12}', failed):
+        raise ValueError('Invalid pending revision')
+    print('Falling back to', previous.name, flush=True)
+    if revisions(previous)[0][:12] != failed[:12]:
+        subprocess.run(['systemctl', 'stop', SERVICE], check=True)
+        switch(ROOT / 'current', previous)
+        subprocess.run(['systemctl', 'start', SERVICE], check=True)
+    else:
+        switch(ROOT / 'current', previous)
+    (STATE / 'failed').write_text(failed)
+    pending.unlink()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--verify', action='store_true', help='exercise both builds without activation')
+    args = parser.parse_args()
+    with (STATE / 'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if (STATE / 'pending').exists():
+            if args.verify:
+                raise RuntimeError('Unresolved deployment')
+            recover()
+            return
+        active = (ROOT / 'current').resolve(strict=True)
+        if active.parent != RELEASES:
+            raise ValueError('Invalid current release')
+        live = revisions(active)
+        if not args.verify:
+            require_ready()
+        mode = '--verify' if args.verify else '--update'
+        failed = STATE / 'failed'
+        held = failed.read_text().strip() if failed.exists() else ''
+        subprocess.run([BUILDER, *live, mode, held], check=True)
+        pair = revisions(CANDIDATE)
+        if args.verify:
+            validate(CANDIDATE)
+            print('Verified without activation:', *pair)
+            return
+        if live == pair:
+            return
+        name = pair[0][:12] + '-' + pair[1][:12]
+        if held == name:
+            raise RuntimeError('Rolled-back pair held for review: ' + name)
+        target = stage(active, pair)
+        validate(target)
+        activate(active, target)
+        failed.unlink(missing_ok=True)
+        previous = (ROOT / 'previous').resolve()
+        for path in RELEASES.iterdir():
+            if (path not in (target, previous) and re.fullmatch('[a-f0-9]{12}-[a-f0-9]{12}', path.name)
+                    and (path / '.automatic').is_file()):
+                shutil.rmtree(path)
+
+
+if __name__ == '__main__':
+    main()

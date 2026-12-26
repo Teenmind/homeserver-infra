@@ -1,0 +1,13 @@
+[Unit]
+Description=Test and publish the inverter main branches
+Wants=network-online.target
+After=network-online.target nginx.service inverter-readings.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/inverter-deploy/update
+StateDirectory=inverter-deploy
+StateDirectoryMode=0700
+TimeoutStartSec=25min
+Nice=10
+IOSchedulingClass=idle

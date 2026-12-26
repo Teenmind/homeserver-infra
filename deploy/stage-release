@@ -1,0 +1,47 @@
+#!/bin/bash
+# Prepare an immutable pair without changing current or starting either process.
+set -euo pipefail
+if (( $# != 2 )); then
+    echo 'Usage: stage-release DASHBOARD_COMMIT DIST_DIRECTORY' >&2
+    exit 2
+fi
+dist=$(realpath "$2")
+cd /opt/homeserver
+test -s "$dist/index.html"
+test -d "$dist/assets"
+if find "$dist" -type l -print -quit | grep -q .; then
+    echo 'Unexpected symbolic link in dashboard' >&2
+    exit 1
+fi
+
+for repo in invertor_datalogger invertor_dashboard; do
+    test "$(git -C "$repo" branch --show-current)" = main
+    test -z "$(git -C "$repo" status --porcelain)"
+    test "$(git -C "$repo" rev-parse HEAD)" = "$(git -C "$repo" rev-parse origin/main)"
+done
+backend=$(git -C invertor_datalogger rev-parse HEAD)
+frontend=$(git -C invertor_dashboard rev-parse HEAD)
+if [[ $frontend != "$1" ]]; then
+    echo 'Dashboard build revision differs from local main' >&2
+    exit 1
+fi
+if ! git -C invertor_datalogger cat-file -e "$backend:src/shelly/controller.cjs"; then
+    echo 'Release lacks the Shelly controller. Refresh both main branches.' >&2
+    exit 1
+fi
+git -C invertor_datalogger grep -q 'createController' "$backend" -- bin/serve-readings.cjs
+git -C invertor_dashboard grep -q '/api/plug' "$frontend" -- src/api/client.ts
+
+mkdir -p releases
+release="releases/${backend:0:12}-${frontend:0:12}"
+test ! -e "$release"
+stage=$(mktemp -d releases/.stage.XXXXXXXX)
+trap 'rm -rf -- "$stage"' EXIT
+git -C invertor_datalogger archive --prefix=backend/ "$backend" | tar -xf - -C "$stage"
+cp -R "$dist" "$stage/dashboard"
+printf 'backend %s\ndashboard %s\n' "$backend" "$frontend" > "$stage/REVISIONS"
+chmod -R u=rwX,go=rX "$stage"
+node --check "$stage/backend/bin/serve-readings.cjs"
+node --check "$stage/backend/src/shelly/controller.cjs"
+mv -T "$stage" "$release"
+echo "$release"

@@ -1,0 +1,12 @@
+#!/bin/bash
+set -eu
+exec systemd-run --quiet --wait --collect --unit=inverter-build \
+    -p DynamicUser=yes -p CacheDirectory=inverter-build -p CacheDirectoryMode=0700 \
+    -p ExecPaths=/var/cache/private/inverter-build \
+    -p PrivateTmp=yes -p PrivateDevices=yes -p ProtectHome=yes -p ProtectSystem=strict \
+    -p "InaccessiblePaths=/opt/homeserver /var/lib/inverter /etc/inverter /var/lib/inverter-deploy" \
+    -p NoNewPrivileges=yes -p Nice=15 -p IOSchedulingClass=idle \
+    -p MemoryHigh=350M -p MemoryMax=440M -p MemorySwapMax=96M -p TasksMax=100 \
+    -p CPUQuota=90% -p CPUWeight=10 -p IOWeight=10 -p RuntimeMaxSec=15min -p OOMScoreAdjust=700 \
+    -p "Environment=PATH=/usr/local/bin:/usr/bin:/bin" \
+    /usr/local/libexec/inverter-deploy/build-main "$@"

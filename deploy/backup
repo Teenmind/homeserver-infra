@@ -1,0 +1,21 @@
+#!/bin/bash
+# Install as /etc/cron.daily/inverter-backup once off-server storage is available.
+set -euo pipefail
+umask 077
+destination=/mnt/inverter-backup
+mountpoint -q "$destination" || { echo 'Inverter backup mount unavailable' >&2; exit 1; }
+exec 9>"$destination/.inverter-backup.lock"
+flock -n 9 || exit 1
+cd /var/lib/inverter
+test -s energy-state.json
+test -d snapshots
+name="inverter-$(date -u +%F).tar"
+tmp=$(mktemp -d "$destination/.partial.XXXXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+# Pin the atomically replaced checkpoint before copying the append-only journal.
+cp energy-state.json "$tmp/"
+tar -cf "$tmp/$name" -C "$tmp" energy-state.json -C /var/lib/inverter snapshots
+tar -tf "$tmp/$name" > /dev/null
+mv -T "$tmp/$name" "$destination/$name"
+cd "$destination"
+printf '%s\n' inverter-????-??-??.tar | sort -r | tail -n +8 | xargs -r rm --

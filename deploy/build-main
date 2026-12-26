@@ -1,0 +1,68 @@
+#!/bin/bash
+# Runs only as the disposable systemd build user. Never start either entry point.
+set -euo pipefail
+export HOME="$CACHE_DIRECTORY" GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+export npm_config_audit=false npm_config_fund=false npm_config_fetch_retries=1
+export VITE_API_BASE_URL=''
+cd "$CACHE_DIRECTORY"
+rm -rf -- candidate
+mkdir candidate
+backend_url=https://github.com/Teenmind/invertor_datalogger.git
+dashboard_url=https://github.com/Teenmind/invertor_dashboard.git
+head_sha() {
+    local ref
+    ref=$(git ls-remote --exit-code "$1" refs/heads/main)
+    [[ $ref =~ ^([a-f0-9]{40})[[:space:]]refs/heads/main$ ]]
+    echo "${BASH_REMATCH[1]}"
+}
+backend=$(head_sha "$backend_url")
+dashboard=$(head_sha "$dashboard_url")
+printf 'backend %s\ndashboard %s\n' "$backend" "$dashboard" > candidate/REVISIONS
+if [[ $1 == "$backend" && $2 == "$dashboard" && $3 != --verify ]]; then
+    echo "Already current: $backend $dashboard"
+    exit 0
+fi
+
+if [[ $3 != --verify && ${4:-} == "${backend:0:12}-${dashboard:0:12}" ]]; then
+    echo "Holding rolled-back release pending review"
+    exit 0
+fi
+
+export_main() {
+    local url=$1 old=$2 revision=$3 dest=$4
+    local repo="$CACHE_DIRECTORY/$dest.git"
+    git init --quiet --bare "$repo"
+    git -C "$repo" fetch --quiet --no-tags "$url" refs/heads/main
+    test "$(git -C "$repo" rev-parse FETCH_HEAD)" = "$revision"
+    git -C "$repo" merge-base --is-ancestor "$old" "$revision" || {
+        echo "$dest main diverged from production. Inspect before retrying." >&2
+        exit 1
+    }
+    mkdir "candidate/$dest"
+    git -C "$repo" archive "$revision" | tar -xf - -C "candidate/$dest"
+}
+
+if [[ $1 != "$backend" || $3 == --verify ]]; then
+    export_main "$backend_url" "$1" "$backend" backend
+    (
+        cd candidate/backend
+        node --check bin/serve-readings.cjs
+        node --check src/shelly/controller.cjs
+        grep -q createController bin/serve-readings.cjs
+        npm test
+        node tests/transport-safety.test.cjs
+    )
+fi
+if [[ $2 != "$dashboard" || $3 == --verify ]]; then
+    export_main "$dashboard_url" "$2" "$dashboard" frontend
+    (
+        cd candidate/frontend
+        grep -q '/api/plug' src/api/client.ts
+        npm ci --ignore-scripts --prefer-offline
+        npm run typecheck
+        npm test -- --maxWorkers=1 --testTimeout=20000
+        npm run build
+    )
+    mv candidate/frontend/dist candidate/dashboard
+    rm -rf candidate/frontend
+fi
